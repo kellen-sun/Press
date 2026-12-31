@@ -25,7 +25,10 @@ def main() -> None:
     args = parser.parse_args()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    dtype = torch.bfloat16 if device == "cuda" else torch.float32
+    if device == "cuda":
+        dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    else:
+        dtype = torch.float32
     print(f"Loading {args.model} on {device} ({dtype})...")
 
     model, model_dir = load_qwen3_model(args.model, device=device, dtype=dtype)

@@ -19,7 +19,7 @@ MODEL_ID = "Qwen/Qwen3-1.7B"
 def test_qwen3_matches_huggingface() -> None:
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
-    dtype = torch.bfloat16
+    dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
     device = "cuda"
 
     press_model, model_dir = load_qwen3_model(MODEL_ID, device=device, dtype=dtype)
