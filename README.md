@@ -1,5 +1,7 @@
 # Press
 
+Press cuz u its like a printing press, printing tokens out.
+
 A clean, hackable LLM inference engine built with **PyTorch + Triton**, targeting **Qwen3-1.7B** on a single GPU (NVIDIA L4).
 
 ## Roadmap
