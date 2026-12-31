@@ -1,0 +1,285 @@
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from press.model.config import Qwen3Config
+
+if TYPE_CHECKING:
+    from press.engine.kv_cache import StaticKVCache
+
+
+class RMSNorm(nn.Module):
+    """RMSNorm matching Hugging Face Qwen3RMSNorm (variance computed in fp32)."""
+
+    def __init__(self, hidden_size: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(hidden_size))
+        self.eps = eps
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        input_dtype = x.dtype
+        x_fp32 = x.to(torch.float32)
+        variance = x_fp32.pow(2).mean(dim=-1, keepdim=True)
+        normed = x_fp32 * torch.rsqrt(variance + self.eps)
+        return self.weight * normed.to(input_dtype)
+
+
+class RotaryEmbedding(nn.Module):
+    """NeoX-style Rotary Position Embeddings with lazy float32 cos/sin cache."""
+
+    def __init__(self, head_dim: int, max_position_embeddings: int, base: float = 1_000_000.0) -> None:
+        super().__init__()
+        self.head_dim = head_dim
+        self.base = base
+        self.max_position_embeddings = max_position_embeddings
+        self._cos_cache: torch.Tensor | None = None
+        self._sin_cache: torch.Tensor | None = None
+        self._max_seq_len_cached = 0
+
+    def _build_cache(self, seq_len: int, device: torch.device) -> None:
+        inv_freq = 1.0 / (
+            self.base ** (torch.arange(0, self.head_dim, 2, device=device, dtype=torch.float32) / self.head_dim)
+        )
+        t = torch.arange(seq_len, device=device, dtype=torch.float32)
+        freqs = torch.outer(t, inv_freq)  # [seq_len, head_dim // 2]
+        emb = torch.cat((freqs, freqs), dim=-1)  # [seq_len, head_dim]
+        self._cos_cache = emb.cos()
+        self._sin_cache = emb.sin()
+        self._max_seq_len_cached = seq_len
+
+    def forward(self, positions: torch.Tensor, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+        max_pos = int(positions.max().item()) + 1
+        if (
+            self._cos_cache is None
+            or max_pos > self._max_seq_len_cached
+            or self._cos_cache.device != positions.device
+        ):
+            target_len = max(max_pos, min(self.max_position_embeddings, max(2048, self._max_seq_len_cached * 2)))
+            self._build_cache(target_len, device=positions.device)
+
+        assert self._cos_cache is not None and self._sin_cache is not None
+        cos = self._cos_cache[positions].to(dtype)  # [..., head_dim]
+        sin = self._sin_cache[positions].to(dtype)
+        return cos, sin
+
+
+def _rotate_half(x: torch.Tensor) -> torch.Tensor:
+    x1 = x[..., : x.shape[-1] // 2]
+    x2 = x[..., x.shape[-1] // 2 :]
+    return torch.cat((-x2, x1), dim=-1)
+
+
+def apply_rotary_pos_emb(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # q, k: [batch, num_heads, seq_len, head_dim]
+    # cos, sin: [batch, seq_len, head_dim] -> [batch, 1, seq_len, head_dim]
+    cos = cos.unsqueeze(1)
+    sin = sin.unsqueeze(1)
+    q_embed = (q * cos) + (_rotate_half(q) * sin)
+    k_embed = (k * cos) + (_rotate_half(k) * sin)
+    return q_embed, k_embed
+
+
+class Qwen3Attention(nn.Module):
+    """Grouped-Query Attention with fused QKV projection and Qwen3 QK-Norm."""
+
+    def __init__(self, config: Qwen3Config, layer_idx: int) -> None:
+        super().__init__()
+        self.layer_idx = layer_idx
+        self.num_heads = config.num_attention_heads
+        self.num_kv_heads = config.num_key_value_heads
+        self.num_kv_groups = config.num_kv_groups
+        self.head_dim = config.head_dim
+
+        self.q_size = self.num_heads * self.head_dim
+        self.kv_size = self.num_kv_heads * self.head_dim
+
+        # Fused QKV projection reduces 3 GEMM launches per layer to 1.
+        self.qkv_proj = nn.Linear(
+            config.hidden_size,
+            self.q_size + 2 * self.kv_size,
+            bias=config.attention_bias,
+        )
+        self.o_proj = nn.Linear(
+            self.q_size,
+            config.hidden_size,
+            bias=config.attention_bias,
+        )
+
+        # Qwen3 applies per-head RMSNorm to Q and K before RoPE.
+        self.q_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        self.k_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        kv_cache: StaticKVCache | None = None,
+        start_pos: int = 0,
+    ) -> torch.Tensor:
+        bsz, seq_len, _ = hidden_states.shape
+
+        qkv = self.qkv_proj(hidden_states)
+        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+
+        q = q.view(bsz, seq_len, self.num_heads, self.head_dim)
+        k = k.view(bsz, seq_len, self.num_kv_heads, self.head_dim)
+        v = v.view(bsz, seq_len, self.num_kv_heads, self.head_dim)
+
+        # QK-Norm before RoPE
+        q = self.q_norm(q).transpose(1, 2)  # [bsz, num_heads, seq_len, head_dim]
+        k = self.k_norm(k).transpose(1, 2)  # [bsz, num_kv_heads, seq_len, head_dim]
+        v = v.transpose(1, 2)               # [bsz, num_kv_heads, seq_len, head_dim]
+
+        q, k = apply_rotary_pos_emb(q, k, cos, sin)
+
+        if kv_cache is not None:
+            k, v = kv_cache.update(self.layer_idx, k, v, start_pos=start_pos)
+
+        # Expand KV heads for GQA
+        if self.num_kv_groups > 1:
+            k = k.repeat_interleave(self.num_kv_groups, dim=1)
+            v = v.repeat_interleave(self.num_kv_groups, dim=1)
+
+        kv_len = k.shape[2]
+        if seq_len == 1:
+            # Single-token decode attends to all cached tokens.
+            attn_out = F.scaled_dot_product_attention(q, k, v, is_causal=False)
+        elif start_pos == 0 and kv_len == seq_len:
+            # Standard full prefill from position 0.
+            attn_out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        else:
+            # Chunked prefill (start_pos > 0, seq_len > 1): explicit causal mask.
+            q_pos = torch.arange(start_pos, start_pos + seq_len, device=q.device).unsqueeze(1)
+            k_pos = torch.arange(kv_len, device=q.device).unsqueeze(0)
+            attn_mask = k_pos <= q_pos  # [seq_len, kv_len], True = attend
+            attn_out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
+
+        attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, seq_len, self.q_size)
+        return self.o_proj(attn_out)
+
+
+class Qwen3MLP(nn.Module):
+    """SwiGLU MLP with fused gate+up projection."""
+
+    def __init__(self, config: Qwen3Config) -> None:
+        super().__init__()
+        self.gate_up_proj = nn.Linear(config.hidden_size, 2 * config.intermediate_size, bias=False)
+        self.down_proj = nn.Linear(config.intermediate_size, config.hidden_size, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        gate, up = self.gate_up_proj(x).chunk(2, dim=-1)
+        return self.down_proj(F.silu(gate) * up)
+
+
+class Qwen3DecoderLayer(nn.Module):
+    def __init__(self, config: Qwen3Config, layer_idx: int) -> None:
+        super().__init__()
+        self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.self_attn = Qwen3Attention(config, layer_idx=layer_idx)
+        self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.mlp = Qwen3MLP(config)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        kv_cache: StaticKVCache | None = None,
+        start_pos: int = 0,
+    ) -> torch.Tensor:
+        residual = hidden_states
+        hidden_states = self.self_attn(
+            self.input_layernorm(hidden_states),
+            cos=cos,
+            sin=sin,
+            kv_cache=kv_cache,
+            start_pos=start_pos,
+        )
+        hidden_states = residual + hidden_states
+
+        residual = hidden_states
+        hidden_states = self.mlp(self.post_attention_layernorm(hidden_states))
+        return residual + hidden_states
+
+
+class Qwen3Model(nn.Module):
+    def __init__(self, config: Qwen3Config) -> None:
+        super().__init__()
+        self.config = config
+        self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
+        self.layers = nn.ModuleList(
+            [Qwen3DecoderLayer(config, layer_idx=i) for i in range(config.num_hidden_layers)]
+        )
+        self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.rotary_emb = RotaryEmbedding(
+            head_dim=config.head_dim,
+            max_position_embeddings=config.max_position_embeddings,
+            base=config.rope_theta,
+        )
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor | None = None,
+        kv_cache: StaticKVCache | None = None,
+        start_pos: int = 0,
+    ) -> torch.Tensor:
+        bsz, seq_len = input_ids.shape
+        hidden_states = self.embed_tokens(input_ids)
+
+        if positions is None:
+            positions = torch.arange(
+                start_pos, start_pos + seq_len, device=input_ids.device, dtype=torch.long
+            ).unsqueeze(0).expand(bsz, -1)
+
+        cos, sin = self.rotary_emb(positions, dtype=hidden_states.dtype)
+
+        for layer in self.layers:
+            hidden_states = layer(
+                hidden_states,
+                cos=cos,
+                sin=sin,
+                kv_cache=kv_cache,
+                start_pos=start_pos,
+            )
+
+        return self.norm(hidden_states)
+
+
+class Qwen3ForCausalLM(nn.Module):
+    def __init__(self, config: Qwen3Config) -> None:
+        super().__init__()
+        self.config = config
+        self.model = Qwen3Model(config)
+        self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+        if config.tie_word_embeddings:
+            self.lm_head.weight = self.model.embed_tokens.weight
+
+    @torch.inference_mode()
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor | None = None,
+        kv_cache: StaticKVCache | None = None,
+        start_pos: int = 0,
+        last_token_only: bool = False,
+    ) -> torch.Tensor:
+        hidden_states = self.model(
+            input_ids=input_ids,
+            positions=positions,
+            kv_cache=kv_cache,
+            start_pos=start_pos,
+        )
+        if last_token_only:
+            hidden_states = hidden_states[:, -1:, :]
+        return self.lm_head(hidden_states)
