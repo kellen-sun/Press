@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import torch
 
+from press.kernels import store_kv_cache
 from press.model.config import Qwen3Config
 
 
@@ -93,21 +94,15 @@ class PagedKVCache:
         """Write K/V tensors of shape [num_tokens, num_kv_heads, head_dim] into paged slots.
 
         Slots with value < 0 are skipped (e.g., already-cached prefix tokens).
+        Dispatches to the fused Triton `store_kv_cache` kernel on CUDA.
         """
-        if slot_mapping.numel() == 0:
-            return
-        valid_mask = slot_mapping >= 0
-        if not bool(valid_mask.all()):
-            slot_mapping = slot_mapping[valid_mask]
-            if slot_mapping.numel() == 0:
-                return
-            k = k[valid_mask]
-            v = v[valid_mask]
-
-        block_ids = slot_mapping // self.block_size
-        block_offsets = slot_mapping % self.block_size
-        self.k_cache[layer_idx, block_ids, :, block_offsets, :] = k
-        self.v_cache[layer_idx, block_ids, :, block_offsets, :] = v
+        store_kv_cache(
+            k,
+            v,
+            self.k_cache[layer_idx],
+            self.v_cache[layer_idx],
+            slot_mapping,
+        )
 
     def get_kv_for_sequence(
         self,
