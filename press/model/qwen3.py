@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
@@ -9,7 +10,19 @@ import torch.nn.functional as F
 from press.model.config import Qwen3Config
 
 if TYPE_CHECKING:
-    from press.engine.kv_cache import StaticKVCache
+    from press.engine.kv_cache import PagedKVCache, StaticKVCache
+
+
+@dataclass
+class PagedAttentionContext:
+    """Per-step metadata for packed variable-length paged attention."""
+
+    kv_cache: PagedKVCache
+    is_prefill: bool
+    slot_mapping: torch.Tensor      # [total_tokens], int64 (-1 skips cache write)
+    q_lens: list[int]               # query token count per sequence
+    kv_lens: list[int]              # total KV context length per sequence
+    block_tables: list[list[int]]   # physical block IDs per sequence
 
 
 class RMSNorm(nn.Module):
@@ -118,6 +131,59 @@ class Qwen3Attention(nn.Module):
         self.q_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.k_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
 
+    def _forward_paged(
+        self,
+        hidden_states: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        paged_ctx: PagedAttentionContext,
+    ) -> torch.Tensor:
+        total_tokens = hidden_states.shape[0]
+        qkv = self.qkv_proj(hidden_states)
+        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+
+        q = self.q_norm(q.view(total_tokens, self.num_heads, self.head_dim))
+        k = self.k_norm(k.view(total_tokens, self.num_kv_heads, self.head_dim))
+        v = v.view(total_tokens, self.num_kv_heads, self.head_dim)
+
+        cos_u = cos.unsqueeze(1)  # [total_tokens, 1, head_dim]
+        sin_u = sin.unsqueeze(1)
+        q = (q * cos_u) + (_rotate_half(q) * sin_u)
+        k = (k * cos_u) + (_rotate_half(k) * sin_u)
+
+        paged_ctx.kv_cache.write_tokens(self.layer_idx, k, v, paged_ctx.slot_mapping)
+
+        outputs: list[torch.Tensor] = []
+        offset = 0
+        for q_len, kv_len, block_table in zip(
+            paged_ctx.q_lens, paged_ctx.kv_lens, paged_ctx.block_tables
+        ):
+            q_i = q[offset : offset + q_len].transpose(0, 1).unsqueeze(0)  # [1, H, q_len, D]
+            k_i, v_i = paged_ctx.kv_cache.get_kv_for_sequence(self.layer_idx, block_table, kv_len)
+            k_i = k_i.unsqueeze(0)  # [1, H_kv, kv_len, D]
+            v_i = v_i.unsqueeze(0)
+
+            if self.num_kv_groups > 1:
+                k_i = k_i.repeat_interleave(self.num_kv_groups, dim=1)
+                v_i = v_i.repeat_interleave(self.num_kv_groups, dim=1)
+
+            if q_len == 1:
+                out_i = F.scaled_dot_product_attention(q_i, k_i, v_i, is_causal=False)
+            elif q_len == kv_len:
+                out_i = F.scaled_dot_product_attention(q_i, k_i, v_i, is_causal=True)
+            else:
+                start_pos = kv_len - q_len
+                q_pos = torch.arange(start_pos, kv_len, device=q_i.device).unsqueeze(1)
+                k_pos = torch.arange(kv_len, device=q_i.device).unsqueeze(0)
+                attn_mask = k_pos <= q_pos
+                out_i = F.scaled_dot_product_attention(q_i, k_i, v_i, attn_mask=attn_mask)
+
+            outputs.append(out_i.squeeze(0).transpose(0, 1).contiguous().view(q_len, self.q_size))
+            offset += q_len
+
+        attn_out = torch.cat(outputs, dim=0)
+        return self.o_proj(attn_out)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -125,7 +191,11 @@ class Qwen3Attention(nn.Module):
         sin: torch.Tensor,
         kv_cache: StaticKVCache | None = None,
         start_pos: int = 0,
+        paged_ctx: PagedAttentionContext | None = None,
     ) -> torch.Tensor:
+        if paged_ctx is not None:
+            return self._forward_paged(hidden_states, cos, sin, paged_ctx)
+
         bsz, seq_len, _ = hidden_states.shape
 
         qkv = self.qkv_proj(hidden_states)
@@ -196,6 +266,7 @@ class Qwen3DecoderLayer(nn.Module):
         sin: torch.Tensor,
         kv_cache: StaticKVCache | None = None,
         start_pos: int = 0,
+        paged_ctx: PagedAttentionContext | None = None,
     ) -> torch.Tensor:
         residual = hidden_states
         hidden_states = self.self_attn(
@@ -204,6 +275,7 @@ class Qwen3DecoderLayer(nn.Module):
             sin=sin,
             kv_cache=kv_cache,
             start_pos=start_pos,
+            paged_ctx=paged_ctx,
         )
         hidden_states = residual + hidden_states
 
@@ -233,7 +305,24 @@ class Qwen3Model(nn.Module):
         positions: torch.Tensor | None = None,
         kv_cache: StaticKVCache | None = None,
         start_pos: int = 0,
+        paged_ctx: PagedAttentionContext | None = None,
     ) -> torch.Tensor:
+        if paged_ctx is not None:
+            if input_ids.ndim == 2:
+                input_ids = input_ids.reshape(-1)
+            if positions is None:
+                raise ValueError("positions must be provided when using paged_ctx")
+            hidden_states = self.embed_tokens(input_ids)
+            cos, sin = self.rotary_emb(positions, dtype=hidden_states.dtype)
+            for layer in self.layers:
+                hidden_states = layer(
+                    hidden_states,
+                    cos=cos,
+                    sin=sin,
+                    paged_ctx=paged_ctx,
+                )
+            return self.norm(hidden_states)
+
         bsz, seq_len = input_ids.shape
         hidden_states = self.embed_tokens(input_ids)
 
@@ -273,13 +362,25 @@ class Qwen3ForCausalLM(nn.Module):
         kv_cache: StaticKVCache | None = None,
         start_pos: int = 0,
         last_token_only: bool = False,
+        paged_ctx: PagedAttentionContext | None = None,
     ) -> torch.Tensor:
         hidden_states = self.model(
             input_ids=input_ids,
             positions=positions,
             kv_cache=kv_cache,
             start_pos=start_pos,
+            paged_ctx=paged_ctx,
         )
         if last_token_only:
-            hidden_states = hidden_states[:, -1:, :]
+            if paged_ctx is not None:
+                last_indices = (
+                    torch.cumsum(
+                        torch.tensor(paged_ctx.q_lens, dtype=torch.long, device=hidden_states.device),
+                        dim=0,
+                    )
+                    - 1
+                )
+                hidden_states = hidden_states[last_indices]
+            else:
+                hidden_states = hidden_states[:, -1:, :]
         return self.lm_head(hidden_states)
