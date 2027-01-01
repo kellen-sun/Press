@@ -121,6 +121,14 @@ class LLMEngine:
         input_ids_t = torch.tensor(input_ids, dtype=torch.long, device=self.device)
         positions_t = torch.tensor(positions, dtype=torch.long, device=self.device)
         slot_mapping_t = torch.tensor(slot_mapping, dtype=torch.long, device=self.device)
+
+        # Build padded [batch_size, max_blocks] block_tables and [batch_size] context_lens
+        # once per decode step so every layer launches a single batched PagedAttention kernel.
+        max_blocks = max(len(bt) for bt in block_tables)
+        padded_tables = [bt + [0] * (max_blocks - len(bt)) for bt in block_tables]
+        block_tables_t = torch.tensor(padded_tables, dtype=torch.int32, device=self.device)
+        context_lens_t = torch.tensor(kv_lens, dtype=torch.int32, device=self.device)
+
         paged_ctx = PagedAttentionContext(
             kv_cache=self.kv_cache,
             is_prefill=False,
@@ -128,6 +136,8 @@ class LLMEngine:
             q_lens=q_lens,
             kv_lens=kv_lens,
             block_tables=block_tables,
+            block_tables_tensor=block_tables_t,
+            context_lens_tensor=context_lens_t,
         )
         return input_ids_t, positions_t, paged_ctx
 
