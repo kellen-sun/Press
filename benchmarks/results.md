@@ -76,3 +76,32 @@ Hardware: **Colab Tesla T4 (15 GB)** | Dtype: **`fp16`** | Triton: **`3.8.0`** |
 
 * **Prefix caching (395-tok prompt):** Cold `83.1 ms` → Warm `74.0 ms` (1.12×).
 * **Next (Phase 3B):** Replace the per-sequence Python KV gather loop with our batched **Triton KV-Store + PagedAttention Decode** kernel to unlock big `batch=4/8` gains.
+
+---
+
+## Phase 3B — Triton `store_kv_cache` & Batched `PagedAttention` Decode (FlashDecoding)
+
+Hardware: **Colab Tesla T4 (15 GB)** | Dtype: **`fp16`** | Triton: **`3.8.0`** | Date: **2027-01-01**
+
+### Verification
+* **CUDA Kernel Parity (`tests/test_triton_kernels.py`):** **38 / 38 PASSED** (`fp16` + `fp32`, including `store_kv_cache` and `paged_attention_decode` with scrambled block tables & GQA)
+* **Real-Weight `Qwen/Qwen3-1.7B` Parity:** Prompt 0 `31/32` (1 near-tied token between PyTorch SDPA and `fp32` online softmax), Prompt 1 `32/32`; `batch=2` matches `batch=1` **32/32** on both prompts!
+
+### Standalone `PagedAttention` Decode Micro-Benchmark (`ctx_len=512`, `block_size=16`, `fp16`)
+
+| Kernel | Batch Size | Phase 2 (Python Gather + SDPA) | Phase 3B (Triton FlashDecoding) | Speedup | Effective HBM BW |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| PagedAttention Decode | 1 | 331.6 µs | **124.4 µs** | **2.67×** | 16.9 GB/s |
+| PagedAttention Decode | 4 | 1185.8 µs | **146.2 µs** | **8.11×** | 57.6 GB/s |
+| PagedAttention Decode | 8 | 2162.9 µs | **153.7 µs** | **14.08×** | **109.6 GB/s** |
+
+### End-to-End `Qwen3-1.7B` Throughput (Phase 2 → Phase 3A → Phase 3B)
+
+| Batch Size | Phase 2 (PyTorch) | Phase 3A (+SwiGLU/RMSNorm/RoPE) | **Phase 3B (+Triton PagedAttention)** | Per-Request Speed (3B) | **Speedup vs Phase 2** |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+| 1 | 23.9 tok/s | 26.7 tok/s | **34.4 tok/s** | 34.4 tok/s | **1.44×** |
+| 4 | 63.9 tok/s | 65.5 tok/s | **112.5 tok/s** | 28.1 tok/s | **1.76×** |
+| 8 | 80.5 tok/s | 82.4 tok/s | **191.5 tok/s** | **23.9 tok/s** | **2.38×** |
+
+* **Key win:** At `batch=8`, per-request speed jumped from `10.1` → **`23.9 tok/s`**—serving **8 concurrent users** at the exact same per-user speed Phase 2 achieved for 1 user (**8.0× total throughput** over Phase 2 `batch=1`)!
+* **Next (Phase 4):** **CUDA Graphs** for decode to eliminate remaining Python/Triton kernel launch overhead (~15–20 ms/step) and push `batch=1` toward 50–70 tok/s and `batch=8` even higher.
