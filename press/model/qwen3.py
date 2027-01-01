@@ -7,7 +7,13 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from press.kernels import apply_rope, fused_add_rmsnorm, rmsnorm, swiglu_from_gate_up
+from press.kernels import (
+    apply_rope,
+    fused_add_rmsnorm,
+    paged_attention_decode,
+    rmsnorm,
+    swiglu_from_gate_up,
+)
 from press.model.config import Qwen3Config
 
 if TYPE_CHECKING:
@@ -24,6 +30,8 @@ class PagedAttentionContext:
     q_lens: list[int]               # query token count per sequence
     kv_lens: list[int]              # total KV context length per sequence
     block_tables: list[list[int]]   # physical block IDs per sequence
+    block_tables_tensor: torch.Tensor | None = None  # [B, max_blocks] int32 for batched decode
+    context_lens_tensor: torch.Tensor | None = None  # [B] int32 for batched decode
 
 
 class RMSNorm(nn.Module):
@@ -153,6 +161,24 @@ class Qwen3Attention(nn.Module):
         k = k_4d.squeeze(0).transpose(0, 1)
 
         paged_ctx.kv_cache.write_tokens(self.layer_idx, k, v, paged_ctx.slot_mapping)
+
+        # REVIEW GUIDE (Phase 3B Batched PagedAttention Decode Fast Path):
+        # During decode (1 query token per sequence), launch a single batched Triton
+        # PagedAttention kernel over all sequences in the batch — zero Python loop,
+        # zero get_kv_for_sequence() HBM copies, zero repeat_interleave GQA copies.
+        if (
+            not paged_ctx.is_prefill
+            and paged_ctx.block_tables_tensor is not None
+            and paged_ctx.context_lens_tensor is not None
+        ):
+            attn_out = paged_attention_decode(
+                q,
+                paged_ctx.kv_cache.k_cache[self.layer_idx],
+                paged_ctx.kv_cache.v_cache[self.layer_idx],
+                paged_ctx.block_tables_tensor,
+                paged_ctx.context_lens_tensor,
+            )
+            return self.o_proj(attn_out.reshape(total_tokens, self.q_size))
 
         outputs: list[torch.Tensor] = []
         offset = 0
