@@ -2,18 +2,21 @@
 
 Press cuz u its like a printing press, printing tokens out.
 
-A clean, hackable LLM inference engine built with **PyTorch + Triton**, targeting **Qwen3-1.7B** on a single GPU (NVIDIA L4).
+A clean, hackable LLM inference engine built with **PyTorch + Triton**, targeting **Qwen3-1.7B** on a single GPU (NVIDIA T4 / L4).
 
 ## Roadmap
-- [x] **Phase 1 — Correctness Baseline:** Direct `.safetensors` loader (with QKV & gate-up fusion), Qwen3 forward pass (QK-Norm, GQA, RoPE, SwiGLU), static KV cache, and logits parity tests against Hugging Face `transformers`.
-- [ ] **Phase 2 — Serving Engine:** PagedAttention `BlockManager`, continuous batching `Scheduler`, and multi-request `LLMEngine`.
-- [ ] **Phase 3 — Triton Kernels:** Fused RMSNorm + residual, RoPE, SwiGLU, and PagedAttention decode kernel.
-- [ ] **Phase 4 — Decode Speed & Benchmarks:** CUDA Graphs for decode + TTFT/TPOT/throughput benchmarks vs. HF & vLLM.
+- [x] **Phase 1 — Correctness Baseline:** Direct `.safetensors` loader (with QKV & gate-up fusion), Qwen3 forward pass (QK-Norm, GQA, RoPE, SwiGLU), static KV cache, and exact logits/token parity tests against Hugging Face `transformers`.
+- [x] **Phase 2 — Serving Engine:** PagedAttention `BlockManager` (with automatic blake2b prefix caching), `PagedKVCache`, continuous-batching `Scheduler` (with preemption), and multi-request `LLMEngine`.
+- [x] **Phase 3A — Elementwise & Reduction Triton Kernels:** Fused `SwiGLU`, `RMSNorm`, `Fused Residual + RMSNorm` (56 round-trips fused across 28 layers), and stride-aware fused `RoPE` (up to 3.15× kernel speedups on T4).
+- [ ] **Phase 3B — Triton PagedAttention (FlashDecoding):** Batched `store_kv_cache` + `paged_attention_decode` Triton kernels using FlashAttention-style online softmax directly over non-contiguous KV pages with native GQA (eliminating the per-sequence Python gather loop).
+- [ ] **Phase 4 — Decode Speed & Benchmarks:** CUDA Graphs for decode (eliminating Python/Triton launch overhead) + full TTFT/TPOT/throughput benchmarks vs. Hugging Face & vLLM.
+
+See [benchmarks/results.md](benchmarks/results.md) for all T4 parity and throughput measurements.
 
 ## Quickstart (Local CPU Smoke Test)
 ```bash
-uv pip install -e ".[dev]"
-pytest tests/test_model_unit.py
+pip install -e ".[dev]"
+pytest tests/test_model_unit.py tests/test_phase2_engine.py tests/test_triton_kernels.py
 ```
 
 ## Running on Google Colab (L4 GPU)
