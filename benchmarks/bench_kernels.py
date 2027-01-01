@@ -9,7 +9,13 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-from press.kernels import apply_rope, fused_add_rmsnorm, rmsnorm, swiglu_from_gate_up
+from press.kernels import (
+    apply_rope,
+    fused_add_rmsnorm,
+    paged_attention_decode,
+    rmsnorm,
+    swiglu_from_gate_up,
+)
 from press.model.qwen3 import RotaryEmbedding, apply_rotary_pos_emb
 
 
@@ -105,6 +111,46 @@ def main() -> None:
             f"{pt_us:>7.1f}us {tr_us:>7.1f}us | {pt_us / tr_us:>6.2f}x | {bw_gb:>6.1f} GB/s"
         )
         print("-" * 88)
+
+    # 5. Phase 3B: Batched PagedAttention Decode vs Phase 2 Python gather+SDPA loop
+    print(f"\n=== Phase 3B PagedAttention Decode Micro-Benchmark (ctx_len=512, block_size=16) ===")
+    print(f"{'Kernel':<34} {'Batch':>6} | {'Phase 2':>9} {'Triton':>9} | {'Speedup':>7} | {'Eff BW':>9}")
+    print("-" * 88)
+    block_size = 16
+    ctx_len = 512
+    blocks_per_seq = ctx_len // block_size
+    num_blocks = 8 * blocks_per_seq
+    k_cache = torch.randn(num_blocks, 8, block_size, 128, device="cuda", dtype=dtype)
+    v_cache = torch.randn(num_blocks, 8, block_size, 128, device="cuda", dtype=dtype)
+
+    def _phase2_paged_loop(q_in: torch.Tensor, raw_tables: list[list[int]]) -> torch.Tensor:
+        outs = []
+        for b, bt in enumerate(raw_tables):
+            idx = torch.tensor(bt, dtype=torch.long, device="cuda")
+            k_i = k_cache[idx].transpose(0, 1).reshape(8, -1, 128)[:, :ctx_len, :]
+            v_i = v_cache[idx].transpose(0, 1).reshape(8, -1, 128)[:, :ctx_len, :]
+            k_i = k_i.repeat_interleave(2, dim=0).unsqueeze(0)
+            v_i = v_i.repeat_interleave(2, dim=0).unsqueeze(0)
+            q_i = q_in[b].unsqueeze(1).unsqueeze(0)
+            outs.append(F.scaled_dot_product_attention(q_i, k_i, v_i, is_causal=False).squeeze(0).squeeze(1))
+        return torch.stack(outs, dim=0)
+
+    for bsz in (1, 4, 8):
+        q_dec = torch.randn(bsz, 16, 128, device="cuda", dtype=dtype)
+        raw_tables = [list(range(b * blocks_per_seq, (b + 1) * blocks_per_seq)) for b in range(bsz)]
+        bt_tensor = torch.tensor(raw_tables, dtype=torch.int32, device="cuda")
+        cl_tensor = torch.full((bsz,), ctx_len, dtype=torch.int32, device="cuda")
+
+        pt_us = _bench_us(lambda: _phase2_paged_loop(q_dec, raw_tables))
+        tr_us = _bench_us(lambda: paged_attention_decode(q_dec, k_cache, v_cache, bt_tensor, cl_tensor))
+        # Bytes read: 2 (K+V) * bsz * 8 kv_heads * ctx_len * 128 * 2 B
+        bytes_moved = (2 * bsz * 8 * ctx_len * 128 + 2 * bsz * 16 * 128) * elem_bytes
+        bw_gb = bytes_moved / (tr_us * 1e-6) / 1e9
+        print(
+            f"{'PagedAttention Decode (ctx=512)':<34} {bsz:>6} | "
+            f"{pt_us:>7.1f}us {tr_us:>7.1f}us | {pt_us / tr_us:>6.2f}x | {bw_gb:>6.1f} GB/s"
+        )
+    print("-" * 88)
 
 
 if __name__ == "__main__":

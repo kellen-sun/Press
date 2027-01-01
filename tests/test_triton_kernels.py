@@ -10,7 +10,14 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from press.kernels import apply_rope, fused_add_rmsnorm, rmsnorm, swiglu_from_gate_up
+from press.kernels import (
+    apply_rope,
+    fused_add_rmsnorm,
+    paged_attention_decode,
+    rmsnorm,
+    store_kv_cache,
+    swiglu_from_gate_up,
+)
 from press.model.qwen3 import RotaryEmbedding, apply_rotary_pos_emb
 
 
@@ -101,3 +108,80 @@ def test_rope_parity(dtype: torch.dtype, bsz: int, seq_len: int, head_dim: int) 
     assert got_q.shape == ref_q.shape and got_k.shape == ref_k.shape
     assert torch.allclose(got_q, ref_q, atol=atol, rtol=1e-2)
     assert torch.allclose(got_k, ref_k, atol=atol, rtol=1e-2)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("head_dim", [128, 96])
+def test_store_kv_cache_parity(dtype: torch.dtype, head_dim: int) -> None:
+    torch.manual_seed(4)
+    num_blocks, num_kv_heads, block_size = 16, 8, 16
+    total_tokens = 11
+
+    # Non-contiguous slice view simulating qkv.split()
+    qkv_buf = torch.randn(total_tokens, 2, num_kv_heads, head_dim, device=DEVICE, dtype=dtype)
+    k = qkv_buf[:, 0]
+    v = qkv_buf[:, 1]
+
+    slots = torch.tensor([-1, 0, 15, 16, 33, -1, 47, 64, 127, 200, 255], dtype=torch.long, device=DEVICE)
+
+    k_cache = torch.zeros(num_blocks, num_kv_heads, block_size, head_dim, device=DEVICE, dtype=dtype)
+    v_cache = torch.zeros_like(k_cache)
+    store_kv_cache(k, v, k_cache, v_cache, slots)
+
+    k_ref = torch.zeros_like(k_cache)
+    v_ref = torch.zeros_like(v_cache)
+    for t, slot in enumerate(slots.tolist()):
+        if slot >= 0:
+            k_ref[slot // block_size, :, slot % block_size, :] = k[t]
+            v_ref[slot // block_size, :, slot % block_size, :] = v[t]
+
+    assert torch.equal(k_cache, k_ref)
+    assert torch.equal(v_cache, v_ref)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("head_dim", [128, 96])
+def test_paged_attention_decode_parity(dtype: torch.dtype, head_dim: int) -> None:
+    torch.manual_seed(5)
+    batch_size = 4
+    num_q_heads, num_kv_heads = 16, 8
+    block_size = 16
+    num_blocks = 32
+    ctx_lens_list = [1, 16, 37, 65]
+
+    k_cache = torch.randn(num_blocks, num_kv_heads, block_size, head_dim, device=DEVICE, dtype=dtype)
+    v_cache = torch.randn(num_blocks, num_kv_heads, block_size, head_dim, device=DEVICE, dtype=dtype)
+    q = torch.randn(batch_size, num_q_heads, head_dim, device=DEVICE, dtype=dtype)
+
+    # Scrambled physical block tables across sequences
+    perm = torch.randperm(num_blocks).tolist()
+    cursor = 0
+    raw_tables: list[list[int]] = []
+    for clen in ctx_lens_list:
+        n_blk = (clen + block_size - 1) // block_size
+        raw_tables.append(perm[cursor : cursor + n_blk])
+        cursor += n_blk
+
+    max_blks = max(len(t) for t in raw_tables)
+    padded = [t + [0] * (max_blks - len(t)) for t in raw_tables]
+    block_tables = torch.tensor(padded, dtype=torch.int32, device=DEVICE)
+    context_lens = torch.tensor(ctx_lens_list, dtype=torch.int32, device=DEVICE)
+
+    got = paged_attention_decode(q, k_cache, v_cache, block_tables, context_lens)
+
+    # Reference via PyTorch SDPA
+    refs = []
+    num_kv_groups = num_q_heads // num_kv_heads
+    for b, (clen, bt) in enumerate(zip(ctx_lens_list, raw_tables)):
+        k_seq = k_cache[bt].transpose(0, 1).reshape(num_kv_heads, -1, head_dim)[:, :clen, :]
+        v_seq = v_cache[bt].transpose(0, 1).reshape(num_kv_heads, -1, head_dim)[:, :clen, :]
+        k_seq = k_seq.repeat_interleave(num_kv_groups, dim=0).unsqueeze(0)
+        v_seq = v_seq.repeat_interleave(num_kv_groups, dim=0).unsqueeze(0)
+        q_seq = q[b].unsqueeze(1).unsqueeze(0)  # [1, H_q, 1, D]
+        out_b = F.scaled_dot_product_attention(q_seq, k_seq, v_seq, is_causal=False)
+        refs.append(out_b.squeeze(0).squeeze(1))
+    ref = torch.stack(refs, dim=0)
+
+    atol = 3e-3 if dtype == torch.float16 else 1e-5
+    assert got.shape == ref.shape and got.dtype == dtype
+    assert torch.allclose(got, ref, atol=atol, rtol=1e-2)
