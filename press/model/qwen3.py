@@ -7,6 +7,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from press.kernels import apply_rope, fused_add_rmsnorm, rmsnorm, swiglu_from_gate_up
 from press.model.config import Qwen3Config
 
 if TYPE_CHECKING:
@@ -34,11 +35,7 @@ class RMSNorm(nn.Module):
         self.eps = eps
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        input_dtype = x.dtype
-        x_fp32 = x.to(torch.float32)
-        variance = x_fp32.pow(2).mean(dim=-1, keepdim=True)
-        normed = x_fp32 * torch.rsqrt(variance + self.eps)
-        return self.weight * normed.to(input_dtype)
+        return rmsnorm(x, self.weight, self.eps)
 
 
 class RotaryEmbedding(nn.Module):
@@ -146,10 +143,14 @@ class Qwen3Attention(nn.Module):
         k = self.k_norm(k.view(total_tokens, self.num_kv_heads, self.head_dim))
         v = v.view(total_tokens, self.num_kv_heads, self.head_dim)
 
-        cos_u = cos.unsqueeze(1)  # [total_tokens, 1, head_dim]
-        sin_u = sin.unsqueeze(1)
-        q = (q * cos_u) + (_rotate_half(q) * sin_u)
-        k = (k * cos_u) + (_rotate_half(k) * sin_u)
+        q_4d, k_4d = apply_rope(
+            q.transpose(0, 1).unsqueeze(0),
+            k.transpose(0, 1).unsqueeze(0),
+            cos.unsqueeze(0),
+            sin.unsqueeze(0),
+        )
+        q = q_4d.squeeze(0).transpose(0, 1)
+        k = k_4d.squeeze(0).transpose(0, 1)
 
         paged_ctx.kv_cache.write_tokens(self.layer_idx, k, v, paged_ctx.slot_mapping)
 
@@ -210,7 +211,7 @@ class Qwen3Attention(nn.Module):
         k = self.k_norm(k).transpose(1, 2)  # [bsz, num_kv_heads, seq_len, head_dim]
         v = v.transpose(1, 2)               # [bsz, num_kv_heads, seq_len, head_dim]
 
-        q, k = apply_rotary_pos_emb(q, k, cos, sin)
+        q, k = apply_rope(q, k, cos, sin)
 
         if kv_cache is not None:
             k, v = kv_cache.update(self.layer_idx, k, v, start_pos=start_pos)
@@ -247,8 +248,7 @@ class Qwen3MLP(nn.Module):
         self.down_proj = nn.Linear(config.intermediate_size, config.hidden_size, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gate, up = self.gate_up_proj(x).chunk(2, dim=-1)
-        return self.down_proj(F.silu(gate) * up)
+        return self.down_proj(swiglu_from_gate_up(self.gate_up_proj(x)))
 
 
 class Qwen3DecoderLayer(nn.Module):
@@ -264,24 +264,44 @@ class Qwen3DecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
+        residual: torch.Tensor | None = None,
         kv_cache: StaticKVCache | None = None,
         start_pos: int = 0,
         paged_ctx: PagedAttentionContext | None = None,
-    ) -> torch.Tensor:
-        residual = hidden_states
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # REVIEW GUIDE (Fused Residual + RMSNorm Handoff):
+        # Instead of adding `residual + mlp_out` at the end of layer `i` and
+        # immediately reading it back in layer `i+1`'s `input_layernorm`, we
+        # pass `(hidden_states, residual)` between layers and fuse the add into
+        # the next layer's RMSNorm — eliminating 56 HBM round-trips across 28 layers.
+        if residual is None:
+            residual = hidden_states
+            hidden_states = self.input_layernorm(hidden_states)
+        else:
+            hidden_states, residual = fused_add_rmsnorm(
+                hidden_states,
+                residual,
+                self.input_layernorm.weight,
+                self.input_layernorm.eps,
+            )
+
         hidden_states = self.self_attn(
-            self.input_layernorm(hidden_states),
+            hidden_states,
             cos=cos,
             sin=sin,
             kv_cache=kv_cache,
             start_pos=start_pos,
             paged_ctx=paged_ctx,
         )
-        hidden_states = residual + hidden_states
 
-        residual = hidden_states
-        hidden_states = self.mlp(self.post_attention_layernorm(hidden_states))
-        return residual + hidden_states
+        hidden_states, residual = fused_add_rmsnorm(
+            hidden_states,
+            residual,
+            self.post_attention_layernorm.weight,
+            self.post_attention_layernorm.eps,
+        )
+        hidden_states = self.mlp(hidden_states)
+        return hidden_states, residual
 
 
 class Qwen3Model(nn.Module):
@@ -314,14 +334,20 @@ class Qwen3Model(nn.Module):
                 raise ValueError("positions must be provided when using paged_ctx")
             hidden_states = self.embed_tokens(input_ids)
             cos, sin = self.rotary_emb(positions, dtype=hidden_states.dtype)
+            residual: torch.Tensor | None = None
             for layer in self.layers:
-                hidden_states = layer(
+                hidden_states, residual = layer(
                     hidden_states,
                     cos=cos,
                     sin=sin,
+                    residual=residual,
                     paged_ctx=paged_ctx,
                 )
-            return self.norm(hidden_states)
+            assert residual is not None
+            hidden_states, _ = fused_add_rmsnorm(
+                hidden_states, residual, self.norm.weight, self.norm.eps
+            )
+            return hidden_states
 
         bsz, seq_len = input_ids.shape
         hidden_states = self.embed_tokens(input_ids)
@@ -333,16 +359,22 @@ class Qwen3Model(nn.Module):
 
         cos, sin = self.rotary_emb(positions, dtype=hidden_states.dtype)
 
+        residual = None
         for layer in self.layers:
-            hidden_states = layer(
+            hidden_states, residual = layer(
                 hidden_states,
                 cos=cos,
                 sin=sin,
+                residual=residual,
                 kv_cache=kv_cache,
                 start_pos=start_pos,
             )
 
-        return self.norm(hidden_states)
+        assert residual is not None
+        hidden_states, _ = fused_add_rmsnorm(
+            hidden_states, residual, self.norm.weight, self.norm.eps
+        )
+        return hidden_states
 
 
 class Qwen3ForCausalLM(nn.Module):
