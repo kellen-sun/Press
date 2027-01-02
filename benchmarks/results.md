@@ -145,3 +145,21 @@ Hardware: **Colab Tesla T4 (15 GB)** | Dtype: **`fp16`** | Model: **`Qwen/Qwen3-
 * **Why `batch=8` scales 6.46× (`64.1 → 413.9 tok/s`):**
   * Decode arithmetic intensity at batch size $B$ is $\approx B$ FLOPs/byte. Even at `batch=8` (~8 FLOPs/byte), we are **25× below the T4’s 203 FLOPs/byte ridge point**, so 8× more tokens only adds `+3.7 ms/step` (`15.61 → 19.33 ms`).
   * To break past `~64–74 tok/s` at `batch=1` on T4, the next lever is shrinking weight bytes via **W4A16 / INT4 quantization** (`3.44 GB → ~0.9 GB`).
+
+---
+
+## Head-to-Head: `Press` Phase 4 vs. Production `vLLM v0.36.0` (V1 Engine)
+
+Hardware: **Colab Tesla T4 (15 GB)** | Dtype: **`fp16`** | Model: **`Qwen/Qwen3-1.7B`** | Date: **2027-01-02**
+Both engines ran with **CUDA Graphs enabled** (`enforce_eager=False`), identical prompts, `max_new_tokens=64`, greedy decoding (identical total generated tokens: `64`, `256`, `494`).
+
+| Engine | Batch | Aggregate tok/s | Per-Req tok/s | TPOT (ms) | `Press` / `vLLM` | Init + Capture |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`Press` Phase 4 (CUDA Graphs)** | 1 | 59.0 | 59.0 | 16.95 ms | **97.7%** | **6.49 s** |
+| `vLLM v0.36.0` (CUDA Graphs) | 1 | 60.4 | 60.4 | 16.57 ms | 100.0% | 115.49 s |
+| **`Press` Phase 4 (CUDA Graphs)** | 4 | **229.5** | **57.4** | **17.43 ms** | **103.0%** | **6.49 s** |
+| `vLLM v0.36.0` (CUDA Graphs) | 4 | 222.8 | 55.7 | 17.95 ms | 100.0% | 115.49 s |
+| **`Press` Phase 4 (CUDA Graphs)** | 8 | **421.6** | **52.7** | **18.98 ms** | **105.0%** | **6.49 s** |
+| `vLLM v0.36.0` (CUDA Graphs) | 8 | 401.6 | 50.2 | 19.92 ms | 100.0% | 115.49 s |
+
+* **Why `Press` edged out `vLLM` at `batch=4/8`:** `Press` runs a lean, zero-IPC single-process loop, whereas `vLLM` V1 pays multi-process IPC (`MainProcess ↔ EngineCore`) and heavier scheduler overhead per step—and `Press` hasn't even applied the **Phase 5** micro-optimizations yet (see [docs/phase5_plan.md](../docs/phase5_plan.md))!
