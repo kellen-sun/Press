@@ -105,3 +105,43 @@ Hardware: **Colab Tesla T4 (15 GB)** | Dtype: **`fp16`** | Triton: **`3.8.0`** |
 
 * **Key win:** At `batch=8`, per-request speed jumped from `10.1` → **`23.9 tok/s`**—serving **8 concurrent users** at the exact same per-user speed Phase 2 achieved for 1 user (**8.0× total throughput** over Phase 2 `batch=1`)!
 * **Next (Phase 4):** **CUDA Graphs** for decode to eliminate remaining Python/Triton kernel launch overhead (~15–20 ms/step) and push `batch=1` toward 50–70 tok/s and `batch=8` even higher.
+
+---
+
+## Phase 4 — CUDA Graphs for Decode & Final Head-to-Head Benchmark
+
+Hardware: **Colab Tesla T4 (15 GB)** | Dtype: **`fp16`** | Model: **`Qwen/Qwen3-1.7B`** | Date: **2027-01-02**
+
+### Verification
+* **CUDA Graph Tests (`tests/test_cuda_graph.py`):** **3 / 3 PASSED** (including real CUDA Graph capture/replay, non-power-of-2 `batch=3` padded into bucket `4` with `slot_mapping = -1`, and KV-cache sentinel integrity)
+* **Graph Capture Time:** `0.65 s` (buckets `[1, 2, 4, 8, 16]`, shared `graph_pool`)
+* **Greedy Parity (`Press` Eager vs. `Press` CUDA Graphs):** **100% exact token-for-token match** at both `batch=1` and `batch=4`
+
+### Final Head-to-Head Table (`max_new_tokens=64`, Tesla T4, `fp16`)
+
+| Engine | Batch | Aggregate tok/s | Per-Request tok/s | TPOT (ms/tok) | Speedup vs. HF | Speedup vs. Phase 3B |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Hugging Face `transformers` | 1 | 23.5 | 23.5 | 42.59 ms | 1.00× | 0.64× |
+| `Press` Phase 3B (Eager) | 1 | 36.8 | 36.8 | 27.17 ms | 1.57× | 1.00× |
+| **`Press` Phase 4 (CUDA Graphs)** | **1** | **64.1** | **64.1** | **15.61 ms** | **2.73×** | **1.74×** |
+| `Press` Phase 3B (Eager) | 4 | 123.3 | 30.8 | 32.43 ms | — | 1.00× |
+| **`Press` Phase 4 (CUDA Graphs)** | **4** | **227.5** | **56.9** | **17.59 ms** | — | **1.84×** |
+| Hugging Face `transformers` | 8 | 160.6 | 20.1 | 49.83 ms | 1.00× | 0.62× |
+| `Press` Phase 3B (Eager) | 8 | 260.5 | 32.6 | 30.71 ms | 1.62× | 1.00× |
+| **`Press` Phase 4 (CUDA Graphs)** | **8** | **413.9** | **51.7** | **19.33 ms** | **2.58×** | **1.59×** |
+
+### Tesla T4 Roofline Model Analysis (`Qwen/Qwen3-1.7B`, `fp16`)
+* **Tesla T4 hardware limits:**
+  * Peak HBM2 bandwidth: **`320 GB/s`** (practical sustained cuBLAS peak ~`256 GB/s`, ~80%)
+  * Peak FP16 Tensor Core compute: **`65 TFLOPS`**
+  * **Ridge point:** $65\text{ TFLOPS} / 320\text{ GB/s} \approx \mathbf{203\text{ FLOPs/byte}}$
+* **Decode memory traffic (`fp16`):**
+  * Reading all 1.72B weights per decode step = **`~3.44 GB`** (KV cache is `< 0.1 GB` at ~90 tokens).
+  * **Absolute hardware floor (`batch=1` @ 320 GB/s):** `10.75 ms/tok` (**`93.0 tok/s`**); practical sustained ceiling (~256 GB/s): **`~74 tok/s`**.
+* **Achieved HBM efficiency (`batch=1`):**
+  * Hugging Face `transformers`: `42.59 ms/tok` → **`81 GB/s`** (**25%** of peak — launch-overhead bound)
+  * `Press` Phase 3B (Eager): `27.17 ms/tok` → **`127 GB/s`** (**40%** of peak — launch-overhead bound)
+  * **`Press` Phase 4 (CUDA Graphs):** `15.61 ms/tok` → **`220 GB/s`** (**69% of datasheet peak / ~86% of sustained practical T4 HBM ceiling!**)
+* **Why `batch=8` scales 6.46× (`64.1 → 413.9 tok/s`):**
+  * Decode arithmetic intensity at batch size $B$ is $\approx B$ FLOPs/byte. Even at `batch=8` (~8 FLOPs/byte), we are **25× below the T4’s 203 FLOPs/byte ridge point**, so 8× more tokens only adds `+3.7 ms/step` (`15.61 → 19.33 ms`).
+  * To break past `~64–74 tok/s` at `batch=1` on T4, the next lever is shrinking weight bytes via **W4A16 / INT4 quantization** (`3.44 GB → ~0.9 GB`).
