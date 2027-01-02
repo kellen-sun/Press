@@ -69,15 +69,37 @@ class RotaryEmbedding(nn.Module):
         self._sin_cache = emb.sin()
         self._max_seq_len_cached = seq_len
 
-    def forward(self, positions: torch.Tensor, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
-        max_pos = int(positions.max().item()) + 1
+    def ensure_cache(self, seq_len: int, device: torch.device | str) -> None:
+        """Pre-build cos/sin tables up to `seq_len` on `device` (CUDA Graph safe)."""
+        target_device = torch.device(device)
         if (
             self._cos_cache is None
-            or max_pos > self._max_seq_len_cached
-            or self._cos_cache.device != positions.device
+            or self._cos_cache.device != target_device
+            or self._max_seq_len_cached < seq_len
         ):
-            target_len = max(max_pos, min(self.max_position_embeddings, max(2048, self._max_seq_len_cached * 2)))
-            self._build_cache(target_len, device=positions.device)
+            self._build_cache(seq_len, device=target_device)
+
+    def forward(self, positions: torch.Tensor, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+        # REVIEW GUIDE (Zero-Sync Fast Path for CUDA Graphs):
+        # Once `ensure_cache(max_position_embeddings, device)` has pre-built the
+        # full table on `positions.device`, skip `positions.max().item()` so no
+        # CPU-GPU synchronization occurs inside CUDA Graph capture.
+        if not (
+            self._cos_cache is not None
+            and self._cos_cache.device == positions.device
+            and self._max_seq_len_cached >= self.max_position_embeddings
+        ):
+            max_pos = int(positions.max().item()) + 1
+            if (
+                self._cos_cache is None
+                or max_pos > self._max_seq_len_cached
+                or self._cos_cache.device != positions.device
+            ):
+                target_len = max(
+                    max_pos,
+                    min(self.max_position_embeddings, max(2048, self._max_seq_len_cached * 2)),
+                )
+                self._build_cache(target_len, device=positions.device)
 
         assert self._cos_cache is not None and self._sin_cache is not None
         cos = self._cos_cache[positions].to(dtype)  # [..., head_dim]
@@ -431,14 +453,19 @@ class Qwen3ForCausalLM(nn.Module):
         )
         if last_token_only:
             if paged_ctx is not None:
-                last_indices = (
-                    torch.cumsum(
-                        torch.tensor(paged_ctx.q_lens, dtype=torch.long, device=hidden_states.device),
-                        dim=0,
+                if paged_ctx.is_prefill:
+                    last_indices = (
+                        torch.cumsum(
+                            torch.tensor(paged_ctx.q_lens, dtype=torch.long, device=hidden_states.device),
+                            dim=0,
+                        )
+                        - 1
                     )
-                    - 1
-                )
-                hidden_states = hidden_states[last_indices]
+                    hidden_states = hidden_states[last_indices]
+                # During decode (`not paged_ctx.is_prefill`), every sequence has
+                # `q_len == 1`, so `hidden_states` already has shape
+                # `[batch_size, hidden_size]` with zero dynamic tensor allocation
+                # (required for CUDA Graph capture).
             else:
                 hidden_states = hidden_states[:, -1:, :]
         return self.lm_head(hidden_states)

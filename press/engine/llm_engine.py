@@ -3,6 +3,7 @@ from __future__ import annotations
 import torch
 
 from press.engine.block_manager import BlockManager
+from press.engine.cuda_graph import CUDAGraphRunner
 from press.engine.generator import SamplingParams, sample_next_token
 from press.engine.kv_cache import PagedKVCache
 from press.engine.scheduler import Scheduler
@@ -20,6 +21,8 @@ class LLMEngine:
         block_size: int = 16,
         max_num_seqs: int = 32,
         max_num_batched_tokens: int = 4096,
+        enable_cuda_graphs: bool = True,
+        max_blocks_per_seq: int | None = None,
     ) -> None:
         self.model = model
         self.config = model.config
@@ -43,6 +46,20 @@ class LLMEngine:
             max_num_seqs=max_num_seqs,
             max_num_batched_tokens=max_num_batched_tokens,
         )
+
+        self.cuda_graph_runner: CUDAGraphRunner | None = None
+        if enable_cuda_graphs and self.device.type == "cuda":
+            resolved_max_blocks = max_blocks_per_seq or min(
+                num_kv_blocks,
+                (self.config.max_position_embeddings + block_size - 1) // block_size,
+            )
+            self.cuda_graph_runner = CUDAGraphRunner(
+                model=self.model,
+                kv_cache=self.kv_cache,
+                max_num_seqs=max_num_seqs,
+                max_blocks_per_seq=resolved_max_blocks,
+            )
+            self.cuda_graph_runner.capture()
 
     def add_request(
         self,
@@ -159,12 +176,29 @@ class LLMEngine:
         else:
             input_ids, positions, paged_ctx = self._prepare_decode(seqs)
 
-        logits = self.model(
-            input_ids=input_ids,
-            positions=positions,
-            paged_ctx=paged_ctx,
-            last_token_only=True,
-        )
+        if (
+            not is_prefill
+            and self.cuda_graph_runner is not None
+            and paged_ctx.block_tables_tensor is not None
+            and paged_ctx.context_lens_tensor is not None
+            and self.cuda_graph_runner.can_replay(
+                len(seqs), paged_ctx.block_tables_tensor.shape[1]
+            )
+        ):
+            logits = self.cuda_graph_runner.replay(
+                input_ids=input_ids,
+                positions=positions,
+                slot_mapping=paged_ctx.slot_mapping,
+                block_tables=paged_ctx.block_tables_tensor,
+                context_lens=paged_ctx.context_lens_tensor,
+            )
+        else:
+            logits = self.model(
+                input_ids=input_ids,
+                positions=positions,
+                paged_ctx=paged_ctx,
+                last_token_only=True,
+            )
         next_token_ids = self._sample(logits, seqs)
         return self.scheduler.postprocess(seqs, next_token_ids, self.eos_ids)
 
